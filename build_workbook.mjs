@@ -30,12 +30,13 @@
  * Usage: node build_workbook.mjs [--from-db] [--out workbook-data.json]
  */
 
-import { readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { connect, DEFAULT_DB_WINDOW_DAYS, meterLine, newestEquityBar, num, r2,
          readCSV, readEquityPrices, readPriceCache, recordEgress } from "./meridian-io.js";
+import { appendFileNames, eachAppendBar } from "./meridian-history.js";
 
 import {
   computeAll,
@@ -101,24 +102,61 @@ if (FROM_DB) {
     console.error(`  no usable cache — read prices_daily since ${cutoff} for ${instrumentCount} equities`);
   }
 } else {
+  // BASE PLUS THE MIRROR, which is the whole of the committed history and not just the
+  // part that stopped moving in September.
+  //
+  // This branch used to read the three base files and nothing else, and §11d is the
+  // story of what that cost: the files are frozen at the 2026-09-06 backfill, so every
+  // run of this path emitted the same numbers while reporting success. The nightly job
+  // works around it by passing --from-db. What nothing did was read `history/appends`,
+  // which the pipeline has been filling every night since -- 558,242 bars across 58
+  // files by 2026-12-11, documented in history/README.md and tested in
+  // check_pipeline.mjs, and read back by nothing at all.
+  //
+  // APPENDS FIRST, into a map, so the base can be filtered as it streams. The merge
+  // rule is last-wins on (Key, Date) and the appends are always the later value, so a
+  // base row an append supersedes is simply never pushed. Done the other way round it
+  // would need a map over all 2.1M base rows; this way the map holds the 558k that can
+  // actually override something.
+  const override = new Map();
+  const appendDir = join(BASE, "history", "appends");
+  if (existsSync(appendDir)) {
+    for (const f of appendFileNames(readdirSync(appendDir))) {
+      eachAppendBar(readFileSync(join(appendDir, f), "utf8"), (b) => {
+        if (b.assetClass !== "equity") return;          // this workbook is equities only
+        override.set(`${b.key}|${b.date}`, b);
+      });
+    }
+  }
   for (const f of readdirSync(BASE).filter((f) => /^meridian-price-history-2090-part\d+of3\.csv$/.test(f)).sort()) {
     for (const r of readCSV(join(BASE, f))) {
+      if (override.has(`${r.ISIN}|${r.Date}`)) continue;
       prices.push({ ISIN: r.ISIN, Date: r.Date, High: num(r.High), Low: num(r.Low),
                     Close: num(r.Close), Volume: num(r.Volume) });
     }
   }
+  for (const b of override.values()) {
+    prices.push({ ISIN: b.key, Date: b.date, High: num(b.high), Low: num(b.low),
+                  Close: num(b.close), Volume: num(b.volume) });
+  }
+  console.error(`  ${override.size.toLocaleString()} bars from the mirror's appends`);
 }
 const asOf = prices.reduce((m, r) => (r.Date > m ? r.Date : m), "");
 console.error(`  ${master.length} instruments, ${prices.length.toLocaleString()} price rows`
-            + ` from ${FROM_DB ? "the database" : "the committed CSVs"}, as of ${asOf}`);
+            + ` from ${FROM_DB ? "the database" : "the committed history"}, as of ${asOf}`);
 
 // A workbook built from stale inputs is the defect this flag exists to fix, and it is
 // invisible in the output -- every sheet renders, every check passes, the date in the
 // header is simply old. So the staleness is asserted rather than trusted.
+// Asserted for BOTH sources now. It was gated on --from-db because the CSV path was
+// known-stale and would have failed every time; now that it reads the mirror too, both
+// paths are supposed to be current and staleness means something is wrong either way.
 const ageDays = Math.round((Date.now() - Date.parse(`${asOf}T00:00:00Z`)) / 86400_000);
-if (FROM_DB && ageDays > 7) {
+if (ageDays > 7) {
   console.error(`\n  newest bar is ${asOf}, ${ageDays} days old.`);
-  console.error("  prices_daily is behind; the daily fetch has not been landing.");
+  console.error(FROM_DB
+    ? "  prices_daily is behind; the daily fetch has not been landing."
+    : "  the committed history is behind; the nightly mirror step has not been landing.");
   process.exit(1);
 }
 

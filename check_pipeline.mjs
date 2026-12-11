@@ -18,8 +18,8 @@ import { egressPerMonthMb, EGRESS_LIMIT_MB, evaluateHealth, mbPerYear,
          equityIds, PLACEHOLDER_CHUNK, PLACEHOLDER_FIX_DATE, RECURRING_SHORTFALL_NIGHTS,
          recurringSymbols,
          RUNS_PER_MONTH, toleratedStreak, usedMbOf, worstLevel } from "./meridian-health.js";
-import { heldKeys, maxDateIn, mergeRows, newestByClass, nextAppendName,
-         windowStart } from "./meridian-history.js";
+import { appendFileNames, eachAppendBar, heldKeys, maxDateIn, mergeRows, newestByClass,
+         nextAppendName, windowStart } from "./meridian-history.js";
 import { SNAPSHOT_TABLES } from "./meridian-schema.js";
 import { arrearsInstrumentDays, barsOf, deepRepullCap, medianNewestStored,
          restatementOf, SETTLEMENT_DAYS, tradingArrearsSince, unabsorbedEventDate,
@@ -771,6 +771,89 @@ await check("append_history diffs on key and date, not on a date watermark alone
   // Corrections must NOT be filtered by `held`: they exist to overwrite what is held.
   const corr = src.slice(src.indexOf("Corrections FIRST"), src.indexOf("TWO QUESTIONS"));
   return /held\.has/.test(corr) ? "the corrections pass is suppressed by `held`" : null;
+});
+
+// ------------------------------------------- reading the mirror back (§11t) ----
+console.log("\nreading the mirror back");
+
+// MERGE ORDER IS NOT STRING ORDER. nextAppendName writes "2026-10-06.csv" and then
+// "2026-10-06.2.csv" for a second run the same day, and the second file holds whatever
+// the first got wrong. Sorted as strings the ".2" lands FIRST, because "2" < "c", which
+// lets the earlier file win every collision — the merge rule exactly inverted.
+await check("a second run's file folds in after the first, not before", () =>
+  eq(appendFileNames(["2026-10-07.csv", "2026-10-06.2.csv", "2026-10-06.csv",
+                      "2026-10-06.10.csv"]),
+     ["2026-10-06.csv", "2026-10-06.2.csv", "2026-10-06.10.csv", "2026-10-07.csv"],
+     "merge order"));
+
+await check("the suffix sorts as a number, not as text", () =>
+  eq(appendFileNames(["2026-10-06.10.csv", "2026-10-06.9.csv", "2026-10-06.2.csv"]),
+     ["2026-10-06.2.csv", "2026-10-06.9.csv", "2026-10-06.10.csv"], "order"));
+
+await check("nothing but an append file is folded in", () =>
+  eq(appendFileNames(["README.md", "2026-10-06.csv", "notes.txt", ".DS_Store",
+                      "2026-13-99.csv", "base.csv"]),
+     ["2026-10-06.csv"], "kept"));
+
+// And the names nextAppendName actually produces must be the names this accepts —
+// asserted against the generator rather than against my memory of it.
+await check("the reader accepts what nextAppendName writes", () => {
+  const made = [];
+  const exists = (f) => made.includes(f);
+  for (let i = 0; i < 3; i++) made.push(nextAppendName("2026-10-06", exists));
+  return eq(appendFileNames([...made].reverse()), made, "round trip");
+});
+
+await check("a bar parses into its seven fields", () => {
+  const out = [];
+  eachAppendBar("AssetClass,Key,Date,High,Low,Close,Volume\n"
+              + "equity,INE001,2026-12-01,11,9,10,500\n", (b) => out.push(b));
+  return eq(out, [{ assetClass: "equity", key: "INE001", date: "2026-12-01",
+                    high: "11", low: "9", close: "10", volume: "500" }], "bar");
+});
+
+await check("the header is not a bar and a short row is not guessed at", () => {
+  const out = [];
+  eachAppendBar("AssetClass,Key,Date,High,Low,Close,Volume\n"
+              + "equity,INE001,2026-12-01,11,9,10,500\n"
+              + "equity,INE002,2026-12-01\n"                       // truncated
+              + "equity,INE003,2026-12-01,1,2,3,4,5\n",            // one too many
+                (b) => out.push(b.key));
+  return eq(out, ["INE001"], "kept");
+});
+
+// An empty volume is a real value in these files — Yahoo reports none for FX — and
+// must survive as empty rather than being dropped with the malformed rows.
+await check("an empty volume is a field, not a missing one", () => {
+  const out = [];
+  eachAppendBar("AssetClass,Key,Date,High,Low,Close,Volume\n"
+              + "currency,EURUSD=X,2026-12-01,1.1,1.0,1.05,\n", (b) => out.push(b.volume));
+  return eq(out, [""], "volume");
+});
+
+// Both consumers, asserted against their source: each needs a database to run.
+await check("the workbook's CSV path reads the mirror, not just the frozen base", () => {
+  const src = readFileSync(new URL("./build_workbook.mjs", import.meta.url), "utf8");
+  if (!/appendFileNames|eachAppendBar/.test(src))
+    return "build_workbook does not read history/appends — the §11d staleness is back";
+  // Appends must be collected BEFORE the base is streamed, or the override map cannot
+  // filter it and the base rows win instead.
+  const a = src.indexOf("const override = new Map()");
+  const b = src.indexOf("meridian-price-history-2090-part");
+  if (!(a > 0 && a < src.lastIndexOf("meridian-price-history-2090-part")))
+    return "the override map is not built before the base files are read";
+  return /override\.has\(`\$\{r\.ISIN\}\|\$\{r\.Date\}`\)/.test(src) ? null
+    : "base rows are not filtered against the appends, so a correction would double the bar";
+});
+
+await check("the restore path reads the mirror, and reads it last", () => {
+  const src = readFileSync(new URL("./load_supabase.mjs", import.meta.url), "utf8");
+  if (!/loadAppendedPrices/.test(src))
+    return "load_supabase cannot see history/appends — a reload would drop every bar since the backfill";
+  const base = src.lastIndexOf("await loadPrices(ids)");
+  const app = src.lastIndexOf("await loadAppendedPrices(ids)");
+  return base > 0 && app > base ? null
+    : "the appends are loaded before the base files, so a base bar would overwrite its own correction";
 });
 
 // ---------------------------------------------------------------- partial failures

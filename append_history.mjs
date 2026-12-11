@@ -34,7 +34,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { heldKeys, maxDateIn, newestByClass, nextAppendName,
+import { appendFileNames, heldKeys, maxDateIn, newestByClass, nextAppendName,
          windowStart } from "./meridian-history.js";
 import { connect, meterLine, readAll, readAllChunked, readCSV } from "./meridian-io.js";
 
@@ -107,7 +107,10 @@ function watermarks() {
   // Append files are small, so these are read properly -- the per-class watermark
   // inside one of them genuinely needs the class column, not just a maximum.
   if (existsSync(APPEND_DIR)) {
-    for (const f of readdirSync(APPEND_DIR).filter((f) => f.endsWith(".csv")).sort()) {
+    // appendFileNames rather than a local glob: one place knows what an append file is
+    // called and what order they fold in (§11t). Order is irrelevant to a maximum, but
+    // two enumerations of one directory is how they drift.
+    for (const f of appendFileNames(readdirSync(APPEND_DIR))) {
       for (const [cls, d] of Object.entries(newestByClass(readCSV(join(APPEND_DIR, f))))) note(cls, d);
     }
   }
@@ -131,7 +134,7 @@ function heldSince(since) {
     if (existsSync(join(BASE, file))) scan(join(BASE, file), 0, 1);
   }
   if (existsSync(APPEND_DIR)) {
-    for (const f of readdirSync(APPEND_DIR).filter((f) => f.endsWith(".csv")).sort()) {
+    for (const f of appendFileNames(readdirSync(APPEND_DIR))) {
       scan(join(APPEND_DIR, f), 1, 2);
     }
   }

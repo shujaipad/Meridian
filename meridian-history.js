@@ -116,3 +116,55 @@ export function windowStart(today, days) {
   const t = Date.parse(`${today}T00:00:00Z`);
   return new Date(t - days * 86400_000).toISOString().slice(0, 10);
 }
+
+// ---------------------------------------------------------------- the appends
+/**
+ * The append files in MERGE ORDER, which is not the order `.sort()` gives them.
+ *
+ * `nextAppendName` writes `2026-10-06.csv` and then `2026-10-06.2.csv` for a second
+ * run the same day, and the second file is the later one — it holds whatever the first
+ * run got wrong. Sorted as plain strings, `2026-10-06.2.csv` lands BEFORE
+ * `2026-10-06.csv`, because "2" is below "c". A consumer folding them in that order
+ * lets the EARLIER file win every collision, which is the merge rule exactly inverted.
+ *
+ * It has not bitten yet: it needs a day with two runs AND the same (Key, Date) in both,
+ * which is a correction landing on a bar the first run of that day had already written.
+ * Found while sizing these files rather than by being hurt, so it is fixed with the
+ * ordering spelled out: date first, then the suffix as a number, with no suffix meaning 1.
+ */
+export function appendFileNames(names) {
+  const parsed = [];
+  for (const n of names) {
+    const m = /^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?\.csv$/.exec(n);
+    // The shape is not enough: \d{2}-\d{2} also matches month 13 and day 99. Only a
+    // date the pipeline could actually have written counts, so it has to round-trip —
+    // and the NaN check comes first, because toISOString THROWS on an invalid date
+    // rather than returning something that compares unequal.
+    if (!m) continue;
+    const t = Date.parse(`${m[1]}T00:00:00Z`);
+    if (Number.isNaN(t) || new Date(t).toISOString().slice(0, 10) !== m[1]) continue;
+    parsed.push({ name: n, date: m[1], seq: m[2] ? Number(m[2]) : 1 });
+  }
+  parsed.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.seq - b.seq));
+  return parsed.map((p) => p.name);
+}
+
+/** The schema every append file carries, whatever class the bar belongs to. */
+export const APPEND_HEADER = "AssetClass,Key,Date,High,Low,Close,Volume";
+
+/**
+ * Each bar in one append file's text, as raw strings — the caller coerces.
+ *
+ * Split on commas without quote handling, which is safe here and only here: every
+ * field is an ISIN, a Yahoo ticker, an ISO date or a plain number, and this file is
+ * written by append_history.mjs rather than received from anywhere. A row that does not
+ * have the full seven fields is skipped rather than guessed at.
+ */
+export function eachAppendBar(text, fn) {
+  eachLine(text, (line) => {
+    const c = line.split(",");
+    if (c.length !== 7) return;
+    fn({ assetClass: c[0], key: c[1], date: c[2],
+         high: c[3], low: c[4], close: c[5], volume: c[6] });
+  });
+}

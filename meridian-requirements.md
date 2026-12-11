@@ -49,7 +49,7 @@ what each defect had in common. As of the first green end-to-end run:
 | Database | ~208 MB of Supabase's 500 MB — ~42%, growing ~114 MB/year (2026-09-28) |
 | Retention | 1,100 days, pruned nightly, so the table is flat rather than growing |
 | Alerting | Built, verified, and **reaching nobody** — the two secrets have never been set, which is why §11l took a week to notice |
-| Checks | 137 pipeline self-checks, 65 browser checks, all negative-tested |
+| Checks | 146 pipeline self-checks, 65 browser checks, all negative-tested |
 
 The prototype this section used to describe — a single client-side artifact with
 user-uploaded CSVs and no automation — is still in the repository as `meridian.jsx`,
@@ -4004,6 +4004,99 @@ push to main and `rls` on its own file. The three that are left (`nightly`, `wat
 never reaches them. `upload-artifact@v6` is therefore the one bump taken on the strength
 of its declared runtime and the stability of `name`/`path` alone. It is also the one
 whose failure costs least: it runs only when something has already gone wrong.
+
+---
+
+## 11t. Something had to read the mirror back
+*(2026-12-11)*
+
+MANBRO dropped — Manbro Industries, `INE348N01042`, 404 on both `.NS` and `.BO`, exactly
+`1 failed` every night and named on all six recorded nights. Same shape as ASHIKA
+(§11o–q), same one-line remedy, and the nightly's nine-night red streak clears with it.
+
+The rest of this entry is one missing piece of plumbing that turned out to be two
+problems wearing the same clothes.
+
+### The backup the restore could not read
+
+`history/README.md` says the committed history is "what made 2026-09-10 survivable" and
+"the input the research sandbox reads". The first half was true of the **base** files and
+false of the appends: **`load_supabase.mjs` read only the three frozen part-files.**
+
+So a reload pressed on 2026-12-11 — `maintenance → reload-prices`, the recovery path
+built after the read-only incident — would have returned `prices_daily` to **2026-09-04**
+and dropped three months, silently, with every row it did write being correct. The mirror
+had been filled faithfully every night since September, fixed in §11r so it is now
+complete, and **read back by nothing at all.** A backup the restore cannot read is not a
+backup; it is a habit.
+
+`build_workbook.mjs` had the same hole from the other side. Its non-`--from-db` branch
+read the frozen base and nothing else, which is §11d's defect still standing six weeks
+after the mirror became current: the nightly works around it by always passing
+`--from-db`, so nobody met it.
+
+Both now read base **plus** appends, and each needed the merge rule applied differently:
+
+- **The restore needs no merge.** The rule is last-wins on (Key, Date) and an upsert on
+  `(universe_id, trade_date)` is last-wins by construction, so folding the files in
+  merge order does it — appends last, after the base, so a correction overwrites the bar
+  it corrects. `ids` is keyed by `identifier`, which is the ISIN for equities and the
+  Yahoo ticker otherwise, exactly what an append's `Key` column holds, so one loop covers
+  all five classes.
+- **The workbook does need one**, because the engine takes a date-sorted series and a
+  duplicate (ISIN, Date) would double-count a day rather than overwrite it. Appends are
+  read **first** into a map and the base is filtered against it as it streams: 558,242
+  append bars is a map worth holding, 2,140,491 base bars is not.
+
+**Verified by agreement, not by inspection.** `node build_workbook.mjs` with no database
+now reads 2,276,635 rows as of 2026-12-11 and produces **4 Golden Breakout candidates** —
+the same 4 the nightly's `screener row count` and `golden_breakout_candidates` report
+from Supabase. Two independent paths over two independent copies of the data reaching the
+same answer, in 16 seconds. The staleness guard, previously gated on `--from-db` because
+the CSV path was known-stale, now applies to both.
+
+### The ordering bug, found by sizing the files and proven on real data
+
+`nextAppendName` writes `2026-10-06.csv` and then `2026-10-06.2.csv` for a second run
+the same day, and the second file holds whatever the first got wrong. **Sorted as
+strings, `.2` lands first** — "2" is below "c" — so a consumer folding them that way
+lets the EARLIER file win every collision. The merge rule, exactly inverted.
+
+The existing enumeration in `append_history.mjs` was
+`readdirSync(dir).filter((f) => f.endsWith(".csv")).sort()`, and copying it into the two
+new consumers was the obvious thing to do. Measured instead:
+
+```
+2026-10-28.csv vs .2.csv:  overlap 30,    disagreeing 30
+2026-11-10.csv vs .2.csv:  overlap 36,    disagreeing 36
+2026-11-17.csv vs .2.csv:  overlap 2,970, disagreeing 711
+2026-11-25.csv vs .2.csv:  overlap 591,   disagreeing 0
+                           total 3,627,   disagreeing 777
+```
+
+**Five days already carry a `.2` file and 777 bars genuinely disagree between the pair.**
+Nothing downstream was ever wrong, because nothing read the mirror — the bug was latent
+precisely *because* the backup was write-only. But the first two consumers to read it
+would have taken the superseded value for 777 bars, and would have looked perfectly
+healthy doing it.
+
+`appendFileNames` now owns both the pattern and the order: date first, then the suffix
+**as a number** (so `.2` precedes `.10`), with no suffix meaning 1. It also rejects a
+name whose date could not exist — `\d{2}-\d{2}` matches month 13 and day 99, and a file
+the pipeline could not have written should not be folded in. That check wanted care of
+its own: `toISOString()` **throws** on an invalid date rather than returning something
+that compares unequal, so the NaN test has to come first. All 58 files on disk are
+recognised; `append_history.mjs`'s two local globs are gone, so one place knows what an
+append file is called.
+
+Self-checks 137 → 146. Negative-tested: plain `.sort()`, a workbook that stops filtering
+the base against the appends, and a restore that loads appends before the base each fail
+the checks written for them.
+
+### Still not fixed
+
+Alerting. Nine red nights this month, each printing an alert to a log nobody reads.
+MANBRO was dead for six nights before anyone looked.
 
 ---
 

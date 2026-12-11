@@ -45,12 +45,14 @@
  * estimated, and a direct dividend of the region choice (§6.8).
  */
 
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync,
+         writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { connect, meterLine, num, readAll, readCSV, sleep, splitCSVLine, TRANSIENT } from "./meridian-io.js";
+import { appendFileNames, eachAppendBar } from "./meridian-history.js";
 
 const BASE = dirname(fileURLToPath(import.meta.url));
 const PROGRESS = join(BASE,
@@ -331,6 +333,66 @@ async function loadPrices(ids) {
   }
 }
 
+// ------------------------------------------------------- the mirror's appends
+/**
+ * THE REST OF THE COMMITTED HISTORY, and the reason this function exists is that
+ * restoring without it loses every bar since the backfill.
+ *
+ * The three base files are frozen at 2026-09-06. Everything since is in
+ * `history/appends`, one immutable file per pipeline run, and until now this script
+ * read none of it. `history/README.md` says these files "are what made 2026-09-10
+ * survivable", and that was true of the base files and false of the appends: a reload
+ * pressed on 2026-12-11 would have returned prices_daily to 2026-09-04 and dropped
+ * three months, silently, with every row it did write being correct. A backup the
+ * restore cannot read is not a backup.
+ *
+ * NO MERGE IS NEEDED HERE, which is the nice part. The rule is last-wins on
+ * (Key, Date) and an upsert on (universe_id, trade_date) is last-wins by construction,
+ * so folding the files in merge order does it — appendFileNames gives that order, and
+ * the base files having gone first means an append correcting a base bar overwrites it.
+ *
+ * `ids` is keyed by `identifier`, which is the ISIN for equities and the Yahoo ticker
+ * for everything else — exactly what an append file's `Key` column holds, for every
+ * class, so one loop covers all five.
+ */
+async function loadAppendedPrices(ids) {
+  const dir = join(BASE, "history", "appends");
+  if (!existsSync(dir)) { console.log("no history/appends — nothing beyond the base files"); return; }
+  const files = appendFileNames(readdirSync(dir));
+  if (!files.length) { console.log("history/appends is empty"); return; }
+
+  console.log(`\nappends: ${files.length} file(s) in merge order`);
+  let readTotal = 0, writtenTotal = 0, skipped = 0;
+  for (const name of files) {
+    const key = `append:${name}`;
+    if (progress.prices[key] === "complete") { skipped++; continue; }
+
+    let batch = [], n = 0, written = 0;
+    const rows = [];
+    eachAppendBar(readFileSync(join(dir, name), "utf8"), (b) => rows.push(b));
+    for (const b of rows) {
+      n++;
+      const id = ids[b.key];
+      if (!id) continue;                        // not in the universe; nothing to attach to
+      if (SINCE && b.date < SINCE) continue;
+      batch.push({ universe_id: id, trade_date: b.date,
+                   high: num(b.high), low: num(b.low), close: num(b.close), volume: int(b.volume) });
+      if (batch.length >= BATCH) {
+        await upsert("prices_daily", batch, "universe_id,trade_date", `${name} row ~${n}`);
+        written += batch.length; batch = [];
+      }
+    }
+    if (batch.length) {
+      await upsert("prices_daily", batch, "universe_id,trade_date", `${name} tail`);
+      written += batch.length;
+    }
+    progress.prices[key] = "complete"; save();
+    readTotal += n; writtenTotal += written;
+  }
+  if (skipped) console.log(`  ${skipped} file(s) already complete, skipped`);
+  console.log(`  ${readTotal.toLocaleString()} bars read, ${writtenTotal.toLocaleString()} written`);
+}
+
 // -------------------------------------------------------------------- main
 const t0 = Date.now();
 if (SINCE) console.log(`loading bars from ${SINCE} onward only (--since)`);
@@ -351,6 +413,8 @@ if (progress.fundamentals !== "complete") {
 
 await loadPrices(ids);
 await loadAssetClassPrices(ids);
+// LAST, so that a correction in an append overwrites the base bar it corrects.
+await loadAppendedPrices(ids);
 
 console.log(`\nloaded in ${((Date.now() - t0) / 60000).toFixed(1)} min`);
 console.log("Verify with verify_load.sql in the Supabase SQL Editor.");
